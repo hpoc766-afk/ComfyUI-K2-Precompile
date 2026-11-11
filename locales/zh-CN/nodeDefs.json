@@ -1,7 +1,7 @@
 {
   "K2PrecompileLoader": {
     "display_name": "K2 模型加载器",
-    "description": "加载K2模型，支持单入口完整DiT前向编译、可选TE/VAE整图与LoRA热插拔。",
+    "description": "加载K2模型，使用Comfy权重与采样生命周期，支持模块级联合注意力和可逆局部融合。",
     "inputs": {
       "dit_name": {
         "name": "主干模型",
@@ -16,28 +16,28 @@
         "tooltip": "选择用于图像与潜空间转换的变分自编码器权重文件。"
       },
       "precompile": {
-        "name": "启用预编译",
-        "tooltip": "整个K2 DiT前向以单入口、fullgraph=True编译，支持原生量化与动态权重读取。"
+        "name": "启用局部融合（旧预编译字段）",
+        "tooltip": "本开关与fuse_epilogue均为true才启用局部融合，否则保原计算。联合注意力涵盖QKV投影到输出投影；权重与采样仍由Comfy负责，无整图runtime。"
       },
       "prefill_tokens": {
         "name": "预填充令牌数",
-        "tooltip": "旧工作流兼容参数；整图编译使用实际token长度，不再预填充。"
+        "tooltip": "已弃用的兼容字段；局部融合使用实际token长度，不执行预填充。"
       },
       "hot_lora": {
         "name": "启用 LoRA 热插拔",
-        "tooltip": "验证 K2 权重名称及适配器维度后，让后续 LoRA 加载节点使用可逆低秩旁路，切换适配器时保持底座权重共享。"
+        "tooltip": "保留普通线性LoRA可逆旁路及已挂hook；LoKr保留Comfy原生权重补丁语义。"
       },
       "fuse_epilogue": {
         "name": "融合前向算子",
-        "tooltip": "融合归一化、调制、激活和Q/K后处理；兼容的INT4投影还会共享输入量化，并融合Q/K归一化与RoPE、输出门控残差。"
+        "tooltip": "必须同时开启precompile；任一开关false保原计算。融合RMSNorm/调制、QK后处理、门控残差和受支持MLP激活乘；LoRA投影保持原调用。"
       },
       "activation_dtype": {
         "name": "DiT 激活精度",
         "tooltip": "auto沿用ComfyUI；fp16使用FP16激活，bf16使用BF16激活。权重存储格式保持不变，继续使用INT4、INT8、FP8等对应计算路径；不改变文本编码器和VAE精度。"
       },
       "full_precompile": {
-        "name": "全部预编译（模型计算）",
-        "tooltip": "在完整DiT编译之外，另编译TE Transformer和VAE编解码。TE/VAE需要自身后端支持完整追踪。"
+        "name": "旧整图选项（已停用）",
+        "tooltip": "已停用的兼容字段；设为true明确报错，不会进入managed/native整图。"
       }
     },
     "outputs": {

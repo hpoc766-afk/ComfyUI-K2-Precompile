@@ -134,7 +134,8 @@ class LoaderOptions(unittest.TestCase):
           'nodes':types.SimpleNamespace(UNETLoader=lambda:types.SimpleNamespace(load_unet=lambda *a:(model,)),CLIPLoader=lambda:types.SimpleNamespace(load_clip=lambda *a,**kw:(clip,)),VAELoader=type('VAE',(),{'vae_list':lambda self:[],'load_vae':lambda self,*a:(vae,)})),
           'comfy.ldm.krea2.model':types.SimpleNamespace(SingleStreamDiT=DiT),
           'comfy.text_encoders.krea2':types.SimpleNamespace(Krea2Tokenizer=object),
-          name+'.runtime':types.SimpleNamespace(patch_krea2=partial),name+'.hot_lora':types.SimpleNamespace(enable_hot_lora=hot),name+'.full_precompile':types.SimpleNamespace(patch_full_models=full)}
+          name+'.runtime':types.SimpleNamespace(patch_krea2=partial),name+'.hot_lora':types.SimpleNamespace(enable_hot_lora=hot),name+'.full_precompile':types.SimpleNamespace(patch_full_models=full),
+          name+'.precision':types.SimpleNamespace(ACTIVATION_DTYPES={'auto':None,'fp16':None,'bf16':None},patch_activation_dtype=lambda m,d:m)}
         with patch.dict(sys.modules,stubs):spec.loader.exec_module(module)
         return module,model,clip,vae,partial,full,hot
 
@@ -143,20 +144,30 @@ class LoaderOptions(unittest.TestCase):
         self.assertEqual(module.K2PrecompileLoader().load('dit','te','vae',False,5120),(m,c,v))
         partial.assert_not_called();full.assert_not_called();hot.assert_not_called()
         optional=module.K2PrecompileLoader.INPUT_TYPES()['optional']
-        self.assertEqual(list(optional),['hot_lora','full_precompile'])
+        self.assertEqual(list(optional),['hot_lora','full_precompile','fuse_epilogue','activation_dtype'])
         self.assertFalse(optional['full_precompile'][1]['default'])
 
     def test_partial_mode_is_preserved(self):
         module,m,c,v,partial,full,hot=self.load_node()
         result=module.K2PrecompileLoader().load('dit','te','vae',True,5120)
         self.assertEqual(result,('partial-model',c,v))
-        partial.assert_called_once_with(m,5120,compile_blocks=True)
+        partial.assert_called_once_with(m,5120,compile_blocks=True,fuse_epilogue=False,hot_lora=False)
         full.assert_not_called();hot.assert_not_called()
 
-    def test_full_mode_takes_priority_and_preserves_hot_switch(self):
+    def test_deprecated_full_mode_fails_without_loading_or_patching(self):
         module,m,c,v,partial,full,hot=self.load_node()
-        result=module.K2PrecompileLoader().load('dit','te','vae',True,5120,hot_lora=True,full_precompile=True)
-        self.assertEqual(result,(('hot','full-model'),'full-clip','full-vae'))
-        full.assert_called_once_with(m,c,v);partial.assert_not_called();hot.assert_called_once_with('full-model')
+        with self.assertRaisesRegex(ValueError,'full_precompile'):
+            module.K2PrecompileLoader().load('dit','te','vae',True,5120,hot_lora=True,full_precompile=True)
+        full.assert_not_called();partial.assert_not_called();hot.assert_not_called()
+
+    def test_local_fusion_preserves_loader_hot_lora_order(self):
+        module,m,c,v,partial,full,hot=self.load_node()
+        result=module.K2PrecompileLoader().load('dit','te','vae',True,0,
+            hot_lora=True,fuse_epilogue=True)
+        self.assertEqual(result,(('hot','partial-model'),c,v))
+        partial.assert_called_once_with(m,0,compile_blocks=True,fuse_epilogue=True,hot_lora=True)
+        hot.assert_called_once_with('partial-model');full.assert_not_called()
+        self.assertIs(module.NODE_CLASS_MAPPINGS['K2PrecompileLoader'],
+                      module.NODE_CLASS_MAPPINGS['K2PrecompileLoader-2'])
 
 if __name__=='__main__':unittest.main()

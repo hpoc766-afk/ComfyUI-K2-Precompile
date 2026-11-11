@@ -150,3 +150,29 @@ def activate_mul(a, b, kind):
                                                 0 if kind == 'silu' else 1, 256,
                                                 enable_fp_fusion=False)
     return out
+
+
+@triton.jit
+def _gated_residual(X, Gate, Value, Y, N: tl.constexpr, D: tl.constexpr,
+                    L: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    dtype: tl.constexpr = Value.dtype.element_ty
+    value = tl.load(Value + i, i < N, 0).to(tl.float32)
+    gate = tl.load(Gate + (i // (L * D)) * D + i % D, i < N, 0).to(tl.float32)
+    residual = tl.load(X + i, i < N, 0).to(tl.float32)
+    product = (value * gate).to(dtype).to(tl.float32)
+    tl.store(Y + i, residual + product, i < N)
+
+
+def gated_residual(x, gate, value):
+    if (not x.is_cuda or x.ndim != 3 or x.dtype not in (torch.float16, torch.bfloat16)
+            or x.shape != value.shape or x.dtype != value.dtype or gate.dtype != x.dtype
+            or gate.shape != (x.shape[0], 1, x.shape[-1])
+            or value.device != x.device or gate.device != x.device
+            or not all(t.is_contiguous() for t in (x, gate, value))):
+        return None
+    out = torch.empty_like(x)
+    _gated_residual[(triton.cdiv(x.numel(), 256),)](
+        x, gate, value, out, x.numel(), x.shape[-1], x.shape[1], 256,
+        enable_fp_fusion=False)
+    return out

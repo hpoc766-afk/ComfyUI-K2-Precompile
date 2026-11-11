@@ -18,6 +18,13 @@ _HOOKS = "k2_hot_lora_hooks"
 _INJECTION = "k2_hot_lora"
 
 
+class HotLoRAHook(BypassForwardHook):
+    def _bypass_forward(self, x, *args, **kwargs):
+        if self.adapter.multiplier == 0:
+            return self.original_forward(x, *args, **kwargs)
+        return super()._bypass_forward(x, *args, **kwargs)
+
+
 class HotLoRAGroup:
     def __init__(self, hooks):
         self.hooks = tuple(hooks)
@@ -99,8 +106,7 @@ def load_hot_lora(model, clip, lora, strength_model, strength_clip, lora_metadat
         else:
             accepted.add(key)
             ranks.add(adapter.weights[1].shape[0])
-            if strength_model != 0:
-                hooks.append(BypassForwardHook(target, adapter, multiplier=strength_model))
+            hooks.append(HotLoRAHook(target, adapter, multiplier=strength_model))
 
     if not accepted:
         return original(model, clip, lora, strength_model, strength_clip, lora_metadata=lora_metadata)
