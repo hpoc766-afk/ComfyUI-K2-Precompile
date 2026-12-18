@@ -27,7 +27,7 @@ def _managed(x, state, key, kind, width):
         raise RuntimeError('K2 full graph: model binding has been released.')
     result = binding.normalized(x) if kind == 1 else None
     if result is None:
-        result = binding.original(x)
+        result = (binding.graph_base(x) if binding.graph_lora_spec else binding.original(x))
     if kind == 3:
         return torch.cat(result, dim=1)
     if kind == 4:
@@ -52,6 +52,16 @@ def _managed_fake(x, state, key, kind, width):
 _LIB.define('managed(Tensor x, Tensor[] state, int key, int kind, int width) -> Tensor')
 _LIB.impl('managed', _managed, 'CompositeExplicitAutograd')
 torch.library.register_fake('k2_fullgraph::managed')(_managed_fake)
+
+
+def _managed_chain(x, state, key, kind, width):
+    # Explicit unsplit fallback: never reuse the base-only implementation.
+    return _BINDINGS[key].original(x)
+
+
+_LIB.define('managed_chain(Tensor x, Tensor[] state, int key, int kind, int width) -> Tensor')
+_LIB.impl('managed_chain', _managed_chain, 'CompositeExplicitAutograd')
+torch.library.register_fake('k2_fullgraph::managed_chain')(_managed_fake)
 
 
 @torch.library.custom_op('k2_fullgraph::activation', mutates_args=())
@@ -169,6 +179,7 @@ class ManagedCall:
         self.fusion = None
         self.forward_stats = {}
         self.native_key = None
+        self.native_prepared = False
         self.native_loras = ()
         self.native_pre_scale = None
         self.native_trace_hooks = False
@@ -177,6 +188,8 @@ class ManagedCall:
         self.joint_norm = False
         self.norm_info = False
         self.norm_width = 0
+        self.graph_base = None
+        self.graph_lora_spec = ()
 
     def can_fuse_norm(self):
         from comfy.ldm.krea2.model import RMSNorm
@@ -225,7 +238,7 @@ class ManagedCall:
                 return None
         return self.fusion.project(self.module, x, gate, residual)
 
-    def prepare(self):
+    def prepare(self, *, runtime_forward=False):
         from .joint_projection import metadata, library_path
         self.joint_info = metadata(self)
         self.joint_available = self.joint_kernels and bool(library_path())
@@ -234,13 +247,53 @@ class ManagedCall:
         self.joint_norm = self.norm_info and self.norm_width == 128
         self.state = [value for param in self.module.parameters(recurse=False)
                       for value in _storage(param)]
-        # Bypass LoRA factors are owned by its hook, rather than the base module.
-        adapter = getattr(getattr(self.original, '__self__', None), 'adapter', None)
-        if adapter is not None:
-            self.state.extend(value for value in getattr(adapter, 'weights', ())
+        # Managed operators execute the current original forward, including its
+        # adapter chain, inside the opaque cast/compute/release boundary. Adapter
+        # factors are not graph operands: adding/removing them must not change
+        # the saved graph ABI. Native capture keeps its existing dependencies.
+        if runtime_forward:
+            import os
+            if self.kind == 0 and os.environ.get('K2_LORA_GRAPH') == '1':
+                from .lora_graph import prepare_lora_chain
+                plan = prepare_lora_chain(self.module, self.original)
+                if plan is not None:
+                    self.graph_base, chain = plan
+                    spec = []
+                    for up, down, scale in chain:
+                        spec.append((len(self.state), scale))
+                        self.state.extend((up, down))
+                    self.graph_lora_spec = tuple(spec)
+            return
+        # Bypass chains own their factors outside the base module. Include every
+        # active hook, not only the outermost adapter, as program dependencies.
+        hook = getattr(self.original, '__self__', None)
+        while getattr(hook, 'adapter', None) is not None:
+            self.state.extend(value for value in getattr(hook.adapter, 'weights', ())
                               if isinstance(value, torch.Tensor))
+            hook = getattr(getattr(hook, 'original_forward', None), '__self__', None)
 
     def __call__(self, x):
+        if self.graph_lora_spec:
+            if (x.dtype != torch.bfloat16 or not x.is_cuda or x.ndim < 2
+                    or any(x.device != self.state[index].device
+                           for index, _ in self.graph_lora_spec)):
+                return torch.ops.k2_fullgraph.managed_chain(
+                    x, self.state, self.key, self.kind, self.width)
+            from .lora_up_epilogue import up_scaled_delta_op
+            # Both branches depend only on x. No dependency on base is passed
+            # into down/up; final sequential additions preserve hook rounding.
+            deltas = []
+            for index, scale in self.graph_lora_spec:
+                up, down = self.state[index:index + 2]
+                hidden = F.linear(x, down)
+                deltas.append(up_scaled_delta_op(hidden, up, scale))
+            base_state = self.state[:self.graph_lora_spec[0][0]]
+            value = torch.ops.k2_fullgraph.managed(x, base_state, self.key, self.kind, self.width)
+            for delta in deltas:
+                value = value + delta
+            return value
+        if self.native_key is not None and self.native_prepared:
+            return torch.ops.k2_native.prepared_projection(x, self.native_key, self.width)
         if self.native_key is not None:
             base_input = x if self.native_pre_scale is None else x * self.native_pre_scale.to(dtype=x.dtype)
             value = torch.ops.k2_native.managed(base_input, self.native_key, self.kind, self.width)
@@ -292,16 +345,30 @@ def norm_mod(module, x, scale, shift, cut=-1):
 
 
 @torch.library.custom_op('k2_fullgraph::activate_mul', mutates_args=())
-def _activate_mul_graph(a: torch.Tensor, b: torch.Tensor, kind: str) -> torch.Tensor:
+def _activate_mul_graph(a: torch.Tensor, b: torch.Tensor, kind: str, key: int = 0) -> torch.Tensor:
     out = None
     if a.is_cuda:
-        from .forward_kernels import activate_mul
+        from .forward_kernels import activate_mul, _activate_mul
+        if (key and kind == 'silu' and a.ndim == 3 and a.shape[0] == 1
+                and a.shape == b.shape and a.dtype == b.dtype and a.is_contiguous() and b.is_contiguous()):
+            from .hot_lora import HotLoRAHook, _needs_bucket
+            hook = getattr(_BINDINGS[key].original, '__self__', None)
+            while type(hook) is HotLoRAHook and hook.bucket_rows:
+                if _needs_bucket(a, hook.adapter.weights[1], hook.bucket_rows):
+                    # Write SwiGLU directly to the prefix. Only clear the tail;
+                    # never recopy the live rows for a full-size LoRA reduction.
+                    full = a.new_empty((1, hook.bucket_rows, a.shape[2]))
+                    _activate_mul[((a.numel() + 255) // 256,)](
+                        a, b, full, a.numel(), 0, 256, enable_fp_fusion=False)
+                    full[:, a.shape[1]:].zero_()
+                    return full[:, :a.shape[1]]
+                hook = getattr(hook.original_forward, '__self__', None)
         out = activate_mul(a, b, kind)
     return out if out is not None else (F.silu(a) if kind == 'silu' else torch.sigmoid(a)) * b
 
 
 @_activate_mul_graph.register_fake
-def _activate_mul_graph_fake(a, b, kind):
+def _activate_mul_graph_fake(a, b, kind, key=0):
     return torch.empty_like(a)
 
 
@@ -310,7 +377,7 @@ def activation_product(module, a, b, kind):
     if isinstance(binding, ManagedCall) and binding.native_key is not None and binding.fuse_epilogue:
         return torch.ops.k2_native.activate_mul(a, b, kind)
     if isinstance(binding, ManagedCall) and binding.fuse_epilogue:
-        return _activate_mul_graph(a, b, kind)
+        return _activate_mul_graph(a, b, kind, binding.key if kind == 'silu' else 0)
     return activation(a, kind) * b
 
 
@@ -435,8 +502,10 @@ def joint_attention_inputs(module, x, freqs):
 
 def linears(x, modules):
     bindings = [module.forward for module in modules]
+    if any(isinstance(b, ManagedCall) and b.graph_lora_spec for b in bindings):
+        return [module(x) for module in modules]
     if all(isinstance(b, ManagedCall) and b.native_key is not None for b in bindings):
-        if any(b.native_trace_hooks or b.native_loras or b.native_pre_scale is not None for b in bindings):
+        if any(b.native_trace_hooks or b.native_prepared or b.native_loras or b.native_pre_scale is not None for b in bindings):
             return [module(x) for module in modules]
         return torch.ops.k2_native.project_many(x, [b.native_key for b in bindings],
                                                 [b.width for b in bindings])
@@ -498,11 +567,13 @@ def attention_inputs(module, x, freqs):
     bindings = [m.forward for m in (module.wq, module.wk, module.wv, module.gate)]
     norms = [m.forward for m in (module.qknorm.qnorm, module.qknorm.knorm)]
     if all(isinstance(b, ManagedCall) and b.native_key is not None for b in bindings + norms):
-        if any(b.native_trace_hooks or b.native_loras or b.native_pre_scale is not None for b in bindings + norms):
+        if any(b.native_trace_hooks or b.native_prepared or b.native_loras or b.native_pre_scale is not None for b in bindings + norms):
             return None
         return torch.ops.k2_native.attention_inputs(x, freqs, [b.native_key for b in bindings],
                                                    [b.width for b in bindings], [n.native_key for n in norms],
                                                    module.heads, module.kvheads)
+    if any(isinstance(b, ManagedCall) and b.graph_lora_spec for b in bindings + norms):
+        return None
     if all(isinstance(b, ManagedCall) and b.fuse_epilogue for b in bindings + norms):
         return _attention_inputs_graph(x, freqs, [t for b in bindings + norms for t in b.state],
                                        [b.key for b in bindings],
@@ -516,8 +587,10 @@ def linear_gated(module, x, gate, residual):
     binding = module.forward
     if not isinstance(binding, ManagedCall):
         return graph_ops_native(module, x, gate, residual)
+    if binding.graph_lora_spec:
+        return residual + gate * module(x)
     if binding.native_key is not None:
-        if binding.native_trace_hooks or binding.native_loras or binding.native_pre_scale is not None:
+        if binding.native_trace_hooks or binding.native_prepared or binding.native_loras or binding.native_pre_scale is not None:
             return residual + gate * module(x)
         return torch.ops.k2_native.gated(x, gate, residual, binding.native_key)
     # Keep the module-call/hook boundary in both modes. The binding owns the
@@ -532,7 +605,8 @@ def graph_ops_native(module, x, gate, residual):
 class ModelBindings:
     """Temporarily install graph adapters; restore every method after the call."""
     def __init__(self, owner, *, fuse_epilogue=False, joint_kernels=True, optimize_io=True,
-                 fuse_input_quant=True, native_execution=True):
+                 fuse_input_quant=True, native_execution=True, prefill_tokens=0):
+        self.prefill_tokens = prefill_tokens
         self.owner = owner
         self.fuse_epilogue = bool(fuse_epilogue)
         self.joint_kernels = bool(joint_kernels)
@@ -540,6 +614,28 @@ class ModelBindings:
         self.fuse_input_quant = bool(fuse_input_quant)
         self.native_execution = bool(native_execution)
         self.adapters = {}
+        self._managed_variants = {}
+        self.routes = {}
+        self.skip_padding = not native_execution and bool(prefill_tokens)
+
+    @contextmanager
+    def program_scope(self):
+        """Stable, model-local slots for saved managed programs; active holds _LOCK."""
+        entries = [entry for entry in self.adapters.values() if isinstance(entry, ManagedCall)]
+        saved = [(entry, entry.key, _BINDINGS.get(-index))
+                 for index, entry in enumerate(entries, 1)]
+        try:
+            for index, (entry, _, _) in enumerate(saved, 1):
+                entry.key = -index
+                _BINDINGS[-index] = entry
+            yield entries
+        finally:
+            for index, (entry, key, previous) in enumerate(saved, 1):
+                entry.key = key
+                if previous is None:
+                    _BINDINGS.pop(-index, None)
+                else:
+                    _BINDINGS[-index] = previous
 
     @contextmanager
     def active(self):
@@ -548,11 +644,30 @@ class ModelBindings:
         from .graph_model import attention, mlp, dit, block, last, _norm_chain_block, _norm_chain_last, _norm_quant_block
         from .norm_quant import library_path as norm_quant_library
         from functools import partial
+        from .hot_lora import HotLoRAHook
         changes, current = [], {}
+        skip_rows = self.skip_padding
+        token_hooks = []
         with _LOCK:
             try:
-                for module in self.owner.modules():
+                for path, module in self.owner.named_modules():
+                    route = self.routes.get(path)
+                    if route is not None:
+                        route.bind(module, changes)
                     original = module.forward
+                    if skip_rows and path.startswith(('blocks.', 'last.', 'pe_embedder')):
+                        # Unknown hooks may inspect the entire bucket, not just independent rows.
+                        if module._forward_hooks or module._forward_pre_hooks:
+                            skip_rows = False
+                        else:
+                            base = original
+                            while type(getattr(base, '__self__', None)) is HotLoRAHook:
+                                hook = base.__self__
+                                if path == 'last.linear' or '.mlp.' in path or '.attn.' in path:
+                                    token_hooks.append(hook)
+                                base = hook.original_forward
+                            skip_rows = (getattr(base, '__self__', None) is module
+                                         and getattr(base, '__func__', None) is type(module).forward)
                     kind, width = None, 0
                     if hasattr(module, 'in_features') and hasattr(module, 'out_features') and hasattr(module, 'weight'):
                         kind, width = 0, module.out_features
@@ -568,12 +683,23 @@ class ModelBindings:
                         kind = 5
                     replacement = None
                     if kind is not None:
-                        previous = self.adapters.get(module)
-                        if previous is None or previous.original != original:
+                        variants = self._managed_variants.setdefault(module, []) if self.native_execution else []
+                        previous = next((entry for entry in variants if entry.original == original
+                                         and entry.kind == kind and entry.width == width), None)
+                        if previous is None:
                             previous = ManagedCall(module, original, kind, width,
                                                    fuse_epilogue=self.fuse_epilogue, joint_kernels=self.joint_kernels,
                                                    optimize_io=self.optimize_io)
-                        previous.prepare()
+                        else:
+                            variants.remove(previous)
+                        # Dynamo weakly guards the assigned callable. Keep recent
+                        # phases alive with their owner, without retaining every
+                        # adapter ever used by a long-running UI session.
+                        variants.append(previous)
+                        del variants[:-8]
+                        previous.prepare(runtime_forward=not self.native_execution)
+                        if previous.graph_lora_spec:
+                            skip_rows = False
                         current[module] = previous
                         replacement = previous
                     elif isinstance(module, krea.Attention) and getattr(original, '__func__', None) is krea.Attention.forward:
@@ -605,6 +731,10 @@ class ModelBindings:
                         module.forward = replacement
                 original_body = self.owner._forward
                 if getattr(original_body, '__func__', None) is krea.SingleStreamDiT._forward:
+                    if skip_rows:
+                        for hook in token_hooks:
+                            changes.append((hook, 'bucket_rows', hook.bucket_rows, 'bucket_rows' in vars(hook)))
+                            hook.bucket_rows = self.prefill_tokens
                     body_key = '_model_body'
                     replacement = self.adapters.get(body_key)
                     chain = bool(self.fuse_epilogue and self.joint_kernels and len(self.owner.blocks)
@@ -612,10 +742,12 @@ class ModelBindings:
                     chain_last = chain and _norm_chain_last(self.owner.last)
                     chain_quant = bool(chain and self.fuse_input_quant and self.native_execution
                                        and norm_quant_library() and all(_norm_quant_block(b) for b in self.owner.blocks))
-                    if (replacement is None or replacement.keywords.get('allow_norm_chain') != chain
+                    if (replacement is None or replacement.keywords.get('skip_rows') != skip_rows
+                            or replacement.keywords.get('allow_norm_chain') != chain
                             or replacement.keywords.get('allow_last_norm') != chain_last
                             or replacement.keywords.get('allow_input_quant') != chain_quant):
-                        replacement = partial(dit, self.owner, allow_norm_chain=chain,
+                        replacement = partial(dit, self.owner, prefill_tokens=self.prefill_tokens,
+                                              skip_rows=skip_rows, allow_norm_chain=chain,
                                               allow_last_norm=chain_last, allow_input_quant=chain_quant)
                     current[body_key] = replacement
                     changes.append((self.owner, '_forward', original_body, '_forward' in self.owner.__dict__))
@@ -631,3 +763,9 @@ class ModelBindings:
                 for adapter in current.values():
                     if isinstance(adapter, ManagedCall):
                         adapter.state = []
+                        adapter.graph_base = None
+                        adapter.graph_lora_spec = ()
+                        if not self.native_execution:
+                            # Saved programs own slots, not bound methods. Do not
+                            # retain an ejected adapter (or its GPU factors).
+                            adapter.original = None

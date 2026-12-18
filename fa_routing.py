@@ -22,11 +22,11 @@ def lower_attention(gm, router=None, device=None):
                 'k2_fullgraph.kohaku_fa', 'k2_fullgraph.kohaku_fa.default'):
             continue
         args = node.args
-        q, k, v = [_example(value) for value in args[:3]]
-        shape, kshape, vshape = [tuple(int(d) for d in value.shape) for value in (q, k, v)]
-        has_gate, sigmoid = args[4] is not None, bool(args[5])
         config = SAFE
         if router is not None and args[3] is None:
+            q, k, v = [_example(value) for value in args[:3]]
+            shape, kshape, vshape = [tuple(int(d) for d in value.shape) for value in (q, k, v)]
+            has_gate, sigmoid = args[4] is not None, bool(args[5])
             problem = (f'{q.dtype}-B{shape[0]}-H{shape[1]}-KV{kshape[1]}-D{shape[3]}'
                        f'-Q{pow2(shape[2],64)}-K{pow2(kshape[2],64)}'
                        f'-G{2 if has_gate and sigmoid else 1 if has_gate else 0}')
@@ -51,7 +51,7 @@ def lower_attention(gm, router=None, device=None):
                 finally:
                     buffers.clear()
         node.target = torch.ops.k2_fullgraph.kohaku_fa_launch.default
-        node.args = (*args, config['BM'], config['BN'], config['warps'], config['stages'])
+        node.args = (*args[:6], config['BM'], config['BN'], config['warps'], config['stages'], *args[6:])
         count += 1
     if count:
         gm.recompile()

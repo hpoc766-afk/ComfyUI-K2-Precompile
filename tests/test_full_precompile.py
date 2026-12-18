@@ -129,12 +129,12 @@ class LoaderOptions(unittest.TestCase):
         class DiT:pass
         diffusion=DiT();model=types.SimpleNamespace(get_model_object=lambda key:diffusion)
         clip=object();vae=object()
-        partial=Mock(return_value='partial-model');full=Mock(return_value=('full-model','full-clip','full-vae'));hot=Mock(side_effect=lambda m:('hot',m))
+        partial=Mock(return_value='partial-model');full=Mock(return_value='full-model');hot=Mock(side_effect=lambda m:('hot',m))
         stubs={name:module,'folder_paths':types.SimpleNamespace(get_filename_list=lambda key:[]),
           'nodes':types.SimpleNamespace(UNETLoader=lambda:types.SimpleNamespace(load_unet=lambda *a:(model,)),CLIPLoader=lambda:types.SimpleNamespace(load_clip=lambda *a,**kw:(clip,)),VAELoader=type('VAE',(),{'vae_list':lambda self:[],'load_vae':lambda self,*a:(vae,)})),
           'comfy.ldm.krea2.model':types.SimpleNamespace(SingleStreamDiT=DiT),
           'comfy.text_encoders.krea2':types.SimpleNamespace(Krea2Tokenizer=object),
-          name+'.runtime':types.SimpleNamespace(patch_krea2=partial),name+'.hot_lora':types.SimpleNamespace(enable_hot_lora=hot),name+'.full_precompile':types.SimpleNamespace(patch_full_models=full),
+          name+'.runtime':types.SimpleNamespace(patch_krea2=partial),name+'.hot_lora':types.SimpleNamespace(enable_hot_lora=hot),name+'.full_precompile':types.SimpleNamespace(patch_krea2_fullgraph=full),
           name+'.precision':types.SimpleNamespace(ACTIVATION_DTYPES={'auto':None,'fp16':None,'bf16':None},patch_activation_dtype=lambda m,d:m)}
         with patch.dict(sys.modules,stubs):spec.loader.exec_module(module)
         return module,model,clip,vae,partial,full,hot
@@ -154,10 +154,18 @@ class LoaderOptions(unittest.TestCase):
         partial.assert_called_once_with(m,5120,compile_blocks=True,fuse_epilogue=False,hot_lora=False)
         full.assert_not_called();hot.assert_not_called()
 
-    def test_deprecated_full_mode_fails_without_loading_or_patching(self):
+    def test_full_mode_wraps_only_dit_before_hot_lora(self):
         module,m,c,v,partial,full,hot=self.load_node()
-        with self.assertRaisesRegex(ValueError,'full_precompile'):
-            module.K2PrecompileLoader().load('dit','te','vae',True,5120,hot_lora=True,full_precompile=True)
+        result=module.K2PrecompileLoader().load('dit','te','vae',True,5120,
+            hot_lora=True,full_precompile=True,fuse_epilogue=False)
+        self.assertEqual(result,(('hot','full-model'),c,v))
+        full.assert_called_once_with(m,fuse_epilogue=True,prefill_tokens=5120)
+        hot.assert_called_once_with('full-model');partial.assert_not_called()
+
+    def test_full_mode_requires_positive_capacity(self):
+        module,m,c,v,partial,full,hot=self.load_node()
+        with self.assertRaisesRegex(ValueError,'prefill_tokens'):
+            module.K2PrecompileLoader().load('dit','te','vae',False,0,full_precompile=True)
         full.assert_not_called();partial.assert_not_called();hot.assert_not_called()
 
     def test_local_fusion_preserves_loader_hot_lora_order(self):

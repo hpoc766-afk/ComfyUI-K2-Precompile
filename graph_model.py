@@ -60,7 +60,8 @@ def attention(module, x, freqs=None, mask=None, transformer_options=None, residu
     output_patches = patches.get('attn1_output_patch', ()) if 'block_index' in options else ()
     if not options.get('optimized_attention_override') and not options.get('wrappers'):
         if not output_patches:
-            projected = kohaku_fa(q, k, v, mask, gate, gate_is_sigmoid)
+            valid = options.get('_k2_prefix') if not input_patches else None
+            projected = kohaku_fa(q, k, v, mask, gate, gate_is_sigmoid, valid)
         else:
             out = kohaku_fa(q, k, v, mask, None, False)
             for patch in output_patches:
@@ -201,7 +202,7 @@ def _norm_chain_last(module):
 
 def dit(module, x, timesteps, context, attention_mask=None, ref_latents=None,
         transformer_options=None, allow_norm_chain=False, allow_last_norm=False,
-        allow_input_quant=False, **kwargs):
+        allow_input_quant=False, prefill_tokens=0, skip_rows=False, **kwargs):
     options = {} if transformer_options is None else transformer_options.copy()
     temporal = x.ndim == 5
     if temporal:
@@ -251,11 +252,36 @@ def dit(module, x, timesteps, context, attention_mask=None, ref_latents=None,
         timestep_zero_index += txtlen
     pos = torch.cat((txtpos, imgpos), dim=1)
     del txtpos, imgpos
+    valid = combined.shape[1]
+    key_mask = None
+    if prefill_tokens:
+        torch._check(valid <= prefill_tokens, lambda: '联合 Token 超出 prefill_tokens，请提高容量')
+        # Zero positions produce identity RoPE. Pad only after text fusion.
+        # PyTorch specializes zero- and one-row allocations. Keep the temporary
+        # tail >= 2, then drop the two spare rows before any model computation.
+        extra = prefill_tokens - valid + 2
+        combined = torch.cat((combined, combined.new_zeros((bs, extra, combined.shape[-1]))), dim=1)[:, :prefill_tokens].contiguous()
+        pos = torch.cat((pos, pos.new_zeros((bs, extra, pos.shape[-1]))), dim=1)[:, :prefill_tokens].contiguous()
+        key_mask = (torch.arange(prefill_tokens, device=x.device) < valid).expand(bs, 1, -1)
+        # One GPU length per DiT call. Preserve the real mask for external hooks.
+        if (not options.get('patches') and not options.get('patches_replace')
+                and not options.get('wrappers') and not options.get('optimized_attention_override')
+                and all(_plain_module(b.attn, attention) and _plain_module(b, block) for b in module.blocks)):
+            options['_k2_prefix'] = key_mask[0, 0].sum(dtype=torch.int32)
+            if skip_rows and bs == 1 and timestep_zero_index is None:
+                # Keep the bucket storage. Give all row-wise ops the same view,
+                # retaining the last 32-key tile and its original attention mask.
+                rows = ((valid + 31) // 32) * 32
+                if prefill_tokens % 32:
+                    rows = torch.sym_min(rows, prefill_tokens)
+                combined = combined[:, :rows]
+                pos = pos[:, :rows]
+                key_mask = key_mask[..., :rows]
     freqs = module.pe_embedder(pos)
     del pos
     options['total_blocks'] = len(module.blocks)
     options['block_type'] = 'single'
-    options['img_slice'] = [txtlen, combined.shape[1]]
+    options['img_slice'] = [txtlen, valid]
     chain = (allow_norm_chain and combined.shape[0] == 1 and timestep_zero_index is None
              and not options.get('patches') and not options.get('patches_replace')
              and not options.get('wrappers') and not options.get('optimized_attention_override'))
@@ -277,7 +303,7 @@ def dit(module, x, timesteps, context, attention_mask=None, ref_latents=None,
                 target_norm = (module.last.norm, final_mod[0], final_mod[1])
             else:
                 target_norm = None
-            result = current(combined, tvec, freqs, None, transformer_options=options,
+            result = current(combined, tvec, freqs, key_mask, transformer_options=options,
                              mod_values=mod_values, pre_normalized=carried, next_norm=target_norm,
                              use_input_quant=quant_chain, pre_quantized=carried_quant,
                              next_quant_target=following.attn.wq if quant_chain and following is not None else None)
@@ -291,7 +317,7 @@ def dit(module, x, timesteps, context, attention_mask=None, ref_latents=None,
                 carried_quant = None
             mod_values = next_mod
         else:
-            combined = current(combined, tvec, freqs, None,
+            combined = current(combined, tvec, freqs, key_mask,
                                timestep_zero_index=timestep_zero_index, transformer_options=options)
     final = (module.last(combined, t, normalized=carried, mod_values=final_mod)
              if chain_last else module.last(combined, t))

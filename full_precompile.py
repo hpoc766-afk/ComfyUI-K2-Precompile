@@ -14,15 +14,16 @@ class FullGraphError(RuntimeError):
 
 
 class FullGraphCall:
-    def __init__(self, original, label, *, fuse_epilogue=False, native_schedule=True, joint_kernels=True,
-                 optimize_io=True, fuse_input_quant=True):
+    def __init__(self, original, label, *, fuse_epilogue=False, native_schedule=False, joint_kernels=True,
+                 optimize_io=True, fuse_input_quant=True, prefill_tokens=0):
         self.original = original
+        self.prefill_tokens = prefill_tokens
         self.label = label
         self.fuse_epilogue = bool(fuse_epilogue)
         self.native_schedule = bool(native_schedule)
-        self.joint_kernels = bool(joint_kernels)
+        self.joint_kernels = bool(joint_kernels and native_schedule)
         self.optimize_io = bool(optimize_io)
-        self.fuse_input_quant = bool(fuse_input_quant)
+        self.fuse_input_quant = bool(fuse_input_quant and native_schedule)
         self.native_plan = None
         self.native_runner = None
         self._native_flat_inputs = None
@@ -30,7 +31,9 @@ class FullGraphCall:
         self._native_outputs = 1
         self._patch_epoch = None
         self.compiled = None
+        self.managed_program = None
         self.bindings = None
+        self.weight_routes = {}
         self.graph_count = 0
         self.graph_nodes = 0
         functools.update_wrapper(self, original)
@@ -99,14 +102,20 @@ class FullGraphCall:
         if is_krea:
             if self.bindings is None:
                 from .graph_ops import ModelBindings
-                self.bindings = ModelBindings(owner, fuse_epilogue=self.fuse_epilogue,
+                self.bindings = ModelBindings(owner, prefill_tokens=self.prefill_tokens, fuse_epilogue=self.fuse_epilogue,
                                               joint_kernels=self.joint_kernels, optimize_io=self.optimize_io,
                                               fuse_input_quant=self.fuse_input_quant, native_execution=self.native_schedule)
+                self.bindings.routes = self.weight_routes
         elif callable(children) and any(hasattr(child, '_v') for child in children()):
             raise FullGraphError(
                 f'全部预编译：{self.label} 的动态权重读取尚未接入完整图。'
             )
         try:
+            if is_krea and not self.native_schedule:
+                if self.managed_program is None:
+                    from .managed_program import ManagedProgram
+                    self.managed_program = ManagedProgram(self.original, self.bindings)
+                return self.managed_program(*args, **kwargs)
             if is_krea and self.native_schedule:
                 with self.bindings.active():
                     if self.native_plan is None:
@@ -122,7 +131,7 @@ class FullGraphCall:
                     self._native_library, self._native_flat_inputs, args, kwargs, self._native_outputs)
                 self._native_flat_inputs = None
                 self.native_plan.save_configuration()
-                logging.info('[K2 native schedule] C++ graph ready; hot forward uses no Python operator callbacks')
+                logging.info('[K2 native schedule] C++ graph ready; projections use original Comfy preparation leases and native consumption')
                 return output
             if self.compiled is None:
                 if is_krea:
@@ -160,13 +169,18 @@ def _native_lifecycle(patcher, call):
         patcher.add_callback(CallbacksMP.ON_DETACH, call.invalidate_native)
 
 
-def patch_krea2_fullgraph(model, *, fuse_epilogue=False):
+def patch_krea2_fullgraph(model, *, fuse_epilogue=False, native_schedule=False, prefill_tokens=0):
     """One compilation entry for the entire DiT; no leaf/block compiler calls."""
     original = model.get_model_object('diffusion_model.forward')
     result = model.clone()
-    call = FullGraphCall(original, 'DiT', fuse_epilogue=fuse_epilogue)
+    call = FullGraphCall(original, 'DiT', fuse_epilogue=fuse_epilogue, native_schedule=native_schedule,
+                         joint_kernels=native_schedule, fuse_input_quant=native_schedule, prefill_tokens=prefill_tokens)
+    if prefill_tokens and not native_schedule:
+        from .weight_route import routes
+        call.weight_routes = routes(model.get_model_object('diffusion_model'))
     result.add_object_patch('diffusion_model.forward', call)
-    _native_lifecycle(result, call)
+    if native_schedule:
+        _native_lifecycle(result, call)
     return result
 
 
@@ -210,7 +224,8 @@ def patch_full_models(model, clip, vae, *, fuse_epilogue=False):
     patched_vae.patcher = vae.patcher.clone()
     call = FullGraphCall(dit_forward, "DiT", fuse_epilogue=fuse_epilogue)
     patched_model.add_object_patch("diffusion_model.forward", call)
-    _native_lifecycle(patched_model, call)
+    if call.native_schedule:
+        _native_lifecycle(patched_model, call)
     patched_clip.patcher.add_object_patch(f"{text_path}.forward", FullGraphCall(te_forward, "TE Transformer"))
     patched_vae.patcher.add_object_patch("encode", FullGraphCall(vae_model.encode, "VAE encode"))
     patched_vae.patcher.add_object_patch("decode", FullGraphCall(vae_model.decode, "VAE decode"))

@@ -29,7 +29,44 @@ def _count(binding, name):
     binding.forward_stats[name] = binding.forward_stats.get(name, 0) + 1
 
 
+import os
+_PACKED_DOWN = os.getenv('K2_LORA_PACKED_DOWN') == '1'
+
+
+def _hot_chain(linear, x):
+    from .hot_lora import HotLoRAHook
+    from .local_fusion import _pure_projection
+    forward = linear.forward
+    if type(getattr(forward, '__self__', None)) is not HotLoRAHook or not _pure_projection(linear):
+        return ()
+    chain = []
+    while type(getattr(forward, '__self__', None)) is HotLoRAHook:
+        hook = forward.__self__
+        if not hook.can_add(x):
+            return ()
+        chain.append(hook)
+        forward = hook.original_forward
+    if getattr(forward, '__self__', None) is not linear or chain[-1].original_force_forward:
+        return ()
+    return tuple(reversed(chain))
+
+
 def project(binding, x, quantized, norm=None, freqs=None):
+    # Only local attention can bypass a verified chain. Keep original order,
+    # and run adapters after leaving the Comfy weight cast context.
+    from .local_fusion import ProjectionView
+    chain = _hot_chain(binding.module, x) if type(binding) is ProjectionView and norm is None else ()
+    packed = [] if chain and _PACKED_DOWN else None
+    out, done = _project(binding, x, quantized, norm, freqs, chain, packed)
+    if out is None:
+        quantized.clear()
+        return binding.module(x), False
+    for hook in chain:
+        out = hook.add_to(x, out, packed or None)
+    return out, done
+
+
+def _project(binding, x, quantized, norm, freqs, chain, packed):
     """Return (projection, norm_and_rope_done), preserving module extensions."""
     from comfy import ops, model_management as mm
     from comfy_kitchen.tensor import QuantizedTensor
@@ -40,8 +77,8 @@ def project(binding, x, quantized, norm=None, freqs=None):
     with binding.native_forward():
         native = (not torch.is_grad_enabled() and not mm.in_training
                   and x.is_cuda and x.dtype in (torch.float16, torch.bfloat16)
-                  and x.ndim == 3 and not has_hooks(linear) and is_native_projection(linear)
-                  and not getattr(linear, 'comfy_force_forward', False)
+                  and x.ndim == 3 and not has_hooks(linear)
+                  and (chain or (is_native_projection(linear) and not getattr(linear, 'comfy_force_forward', False)))
                   and not getattr(linear, '_full_precision_mm', False)
                   and not getattr(linear, 'comfy_force_cast_weights', False)
                   and getattr(linear, 'pre_quant_scale', None) is None
@@ -63,6 +100,8 @@ def project(binding, x, quantized, norm=None, freqs=None):
         else:
             native = False
         if not native:
+            if chain:
+                return None, False
             out = linear(x)
             # Module hooks may modify x in place. Later projections must
             # quantize the current input, rather than reuse an earlier buffer.
@@ -95,6 +134,8 @@ def project(binding, x, quantized, norm=None, freqs=None):
             else:
                 _count(binding, 'shared_quantizations')
             qa, xs = quantized[cache_key]
+            if packed is not None:
+                packed.extend((qa, xs, p.convrot_groupsize))
             qw, ws = weight.layout_cls.get_plain_tensors(weight)
             fused = (norm is not None and freqs is not None and bias is None
                      and x.shape[0] == 1 and norm.module.scale.numel() == 128

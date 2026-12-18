@@ -1,79 +1,101 @@
-# ComfyUI-K2-Precompile · Kohaku 局部融合（实验）
+# ComfyUI-K2-Precompile · Kohaku
 
-用于 ComfyUI 的 **K2 模型加载器**，分类 `K2/模型加载`，输出 MODEL、CLIP、VAE。当前加载器提供可逆的模块级局部融合，不再从节点进入 managed/native 完整图 runtime。**本版本未证明加速或数值等价**，请按实验候选使用。
+面向 **Krea2** 的 ComfyUI 模型加载器。一次加载主干模型、文本编码器和 VAE，接回原来的采样器即可。适合连续出图、经常换分辨率或切换 LoRA 的工作流。
 
-## 安装
+**核心功能：完整 DiT 预编译、跨分辨率复用、跳过无效填充、LoRA 热插拔。** 在 RTX 4060 Laptop 8 GB 上，使用 5120 Token 容量和 Rank 32 LoRA，1024×1024 的 8 步采样实测 **14.55 秒**，1008×688 为 **9.15 秒**。这是预热后的采样时间，不含首次编译、文本编码和 VAE 解码。
+
+[快速开始](#快速开始) · [性能实测](#性能实测) · [支持范围](#支持范围) · [容量怎么选](#容量怎么选) · [常见问题](#常见问题)
+
+## 能做什么
+
+- **换尺寸、换提示词，尽量不重编译。** 把整个去噪主干（DiT）编译成一张图。同一容量内，兼容的图片宽高和文本长度可以变化。编译结果保存在本机，重启后也可以复用。
+- **容量留有余量，不必每步都算满。** Kohaku FlashAttention 跳过整块无效区域；INT4 投影、输入量化、MLP、归一化、位置编码和残差等按有效区域计算。边界保留必要的对齐和遮罩。
+- **切换、叠加普通线性 LoRA。** 不需要把 LoRA 合并进主模型。同一次采样临时解除挂载时，避免来回搬运权重；真正卸载时释放显存副本。LoKr 仍走 ComfyUI 的权重补丁路径。
+- **配合低显存卸载。** 权重由 ComfyUI 在内存和显存之间调度。插件记录受支持的 ConvRot INT4 层应采用的计算方式，避免仅因权重换了位置就绕过 INT4 激活量化。
+
+## 快速开始
+
+在 **ComfyUI 根目录**执行，安装后重启。已安装的用户只需更新原目录，不要保留两份插件。
 
 ```bash
 git clone https://github.com/hpoc766-afk/ComfyUI-K2-Precompile.git custom_nodes/ComfyUI-K2-Precompile
 ```
 
-只保留一份插件，重启 ComfyUI。需要支持 Krea2、ModelPatcher、`PatcherInjection`、LoRA bypass 的兼容 ComfyUI，以及 PyTorch、Triton、comfy-kitchen。权重由用户自行安装；本节点不下载模型或自动升级依赖。
+需要支持 Krea2 和 LoRA 旁路的 ComfyUI，以及能在该环境运行的 PyTorch、Triton 和 comfy-kitchen。完整图模式使用 PyTorch Inductor；Windows 请准备 Visual Studio C++ 生成工具和 Windows SDK。插件不会自动下载权重或升级依赖。
 
-## 开关与旧工作流兼容
-
-旧 `K2PrecompileLoader` 和兼容名称 `K2PrecompileLoader-2` 指向同一个类，不是两套实现，不需要新建 sampler 节点。
-
-| 字段 | 当前行为 |
+| 放入 ComfyUI 的目录 | 实测使用的文件（示例） |
 |---|---|
-| `precompile` | 旧字段名，UI 显示局部融合；必须与 `fuse_epilogue` **均为 true** 才安装局部融合 |
-| `fuse_epilogue` | 与上项组成二态开关；任一 false 保留原计算，不隐含单独 FA 模式 |
-| `full_precompile` | **已停用且不向后兼容**：true 在加载权重前明确报错；旧工作流必须改 false |
-| `prefill_tokens` | 仅兼容接受，不 padding、不限制实际 token 长度；负值仍拒绝 |
-| `hot_lora` | 保留普通线性 LoRA 可逆低秩旁路；并不表示启用完整图或程序缓存 |
-| `activation_dtype` | `auto` / `fp16` / `bf16`，与权重存储格式分开；不改变 TE/VAE 精度 |
+| `models/diffusion_models/` | `Krea2-Turbo-int4-ConvRot-ComfyUI.safetensors` |
+| `models/text_encoders/` | `qwen3-vl-4b-heretic_fp8_e4m3fn.safetensors` |
+| `models/vae/` | `qwen_image_vae.safetensors` |
+| `models/loras/` | 可选，适配 Krea2 的 LoRA |
 
-默认两个融合开关均关闭。启用局部融合后首次 Triton 调用可能 JIT；不需要为这条路径构建 native 整图执行器。无 hook 的受支持 ConvRot INT4 投影可以共享本次调用的输入量化；其他投影保留原模块调用。
+1. 在 `K2/模型加载` 添加 **K2 模型加载器-2**，选择三个权重。旧的 **K2 模型加载器** 指向同一实现。
+2. 将 `MODEL` 接到 LoRA 加载器或采样器，`CLIP` 接文本编码，`VAE` 接解码。无需更换 KSampler。
+3. **打开 `full_precompile`，`prefill_tokens` 先设为 `5120`，`activation_dtype` 保持 `auto`。** 如果要用普通 LoRA，再打开 `hot_lora`，在本节点之后加载 LoRA。
+4. 第一次采样会编译，耗时可能明显长于后续出图。控制台的 `[K2 hub] compile` 表示新编译，`[K2 hub] load` 表示从磁盘加载。
 
-## 当前计算边界
+| 模式 | `full_precompile` | `precompile` | `fuse_epilogue` |
+|---|---|---|---|
+| 完整 DiT 预编译（推荐连续出图） | 开 | 不影响 | 自动启用图内融合 |
+| 仅局部融合 | 关 | 开 | 开 |
+| 不启用上述两项优化（默认） | 关 | 关 | 关 |
 
-- **Attention B** 是整个模块数据流：当前 Q/K/V/gate 投影 → QK RMSNorm/RoPE → GQA Kohaku FA 和 gate → 当前输出投影。它是多个算子/内核，不是一个 mega-kernel。GQA FA 不复制 K/V heads。
-- 主 block / last layer 可用 RMSNorm＋modulation、门控残差；支持的 MLP 使用显式低精度舍入的 SiLU×乘法融合。
-- 普通 HotLoRA 的实际 module 调用与 adapter 内部 down/up 保留；LoKr 仍由 Comfy 原权重补丁及 cast/requant 处理。未知自定义 MLP callable/hook 保留原段。QKNorm 及子 norm hooks 保留原调用；attention patches、replacement、override 等在投影前选择原 attention。
-- 模型加载、反量化/权重准备、DynamicVRAM/offload、临时权重释放、conditioning、采样循环及 VAE 仍由 Comfy 负责。插件不另建权重池，不接管 sampler，不缓存旧 LoRA 输出或权重。
-- **未接入** normalized packed inputquant chain；未使用 packed joint GEMM。日志里的安装数量不是实际融合命中计数，没有真实 FFN 动态命中统计。
+`precompile` 是旧的局部融合字段，**只打开它不会编译整张图**。`hot_lora` 和 `activation_dtype` 独立设置。完整图只编译 DiT 前向，不编译文本编码器、采样循环或 VAE。
 
-实现入口：[runtime.py](runtime.py)、[local_fusion.py](local_fusion.py)；融合内核：[forward_kernels.py](forward_kernels.py)、[Kohaku FA](KohakuKernelRouter/attention.py)；受支持投影共享量化：[projection_fusion.py](projection_fusion.py)。旧 fullgraph/native 源码保留作历史/开发用途，不是当前节点的承诺或默认路径。
+## 性能实测
 
-## 实测状态与限制
+**对照方式：** 两组都已开启完整 DiT 预编译和 Attention 填充跳过，只改变其余主干是否跳过填充。下表衡量这一步带来的额外收益，**不是与原生 ComfyUI 的对比**。发布代码在这组测量后收紧了 LoRA 快速路径的后端限制，六组数据没有全部重跑。
 
-固定 Krea2 ConvRot INT4、多 LoRA/LoKr、两段采样、2096×896 工作流的四次正常请求：
+| Token 容量 | 分辨率 | LoRA | 主干按满容量计算 | 主干跳过填充 | 耗时下降 |
+|---:|---|---|---:|---:|---:|
+| 4160 | 1024×1024 | 无 | 12.04 s | **11.89 s** | 1.22% |
+| 4160 | 1024×1024 | Rank 32 | 14.46 s | **14.41 s** | 0.36% |
+| 5120 | 1024×1024 | 无 | 13.81 s | **12.41 s** | 10.18% |
+| 5120 | 1024×1024 | Rank 32 | 16.18 s | **14.55 s** | 10.08% |
+| 5120 | 1008×688 | 无 | 10.43 s | **7.49 s** | 28.20% |
+| 5120 | 1008×688 | Rank 32 | 13.29 s | **9.15 s** | 31.14% |
 
-| 模式 | 完整请求秒数 | 第一段进度 s/it | 第二段进度 s/it |
-|---|---:|---:|---:|
-| 原计算 R1 | 106.24 | 7.34 | 5.61 |
-| 原计算 R2（官方释放后） | 102.03 | 7.24 | 5.54 |
-| 局部融合 R3 | 116.20 | 8.19 | 5.88 |
-| 局部融合 R4（官方释放后） | 108.79 | 8.16 | 6.05 |
+**怎么读这张表？** 相同图片放进更大的桶，不会因此变快。跳过填充的价值在于：可以用一个容量覆盖多种尺寸，同时减少小图为大图预留空间付出的计算成本。接近满桶时收益很小，百分之一左右的差异也可能受运行波动影响。
 
-**没有加速证据。** 两组来自不同时段/进程；s/it 是归档进度显示值，不是独立测得的 DiT 热态时间。参考和融合各自重复均 nonexact，当前数值等价/确定性未证明，不设臆造容差。后续四次单前向观测尝试均未执行原始 DiT，未产生有效 trace，因此没有 kernel 时间或实际搬运量的测量成果。临时采集驱动不随本次发布，也不能把其离线修复测试当 GPU 验证。
+- **环境：** Windows，RTX 4060 Laptop 8 GB，Python 3.12，PyTorch 2.9.1+cu130，Krea2 Turbo ConvRot INT4，BF16 激活，Batch 1。
+- **方法：** 真实 ComfyUI KSampler，Euler / `kl_optimal`，8 步，CFG 1，固定种子 316，文本 28 Token。两种模式各预热一次，再按 A、B、B、A 交替采样，分别取两次均值。百分比按未舍入时间计算。Rank 32 LoRA 强度为 0.66。
+- **LoRA 选项：** 测量时在启动 ComfyUI 前设置了 `K2_LORA_UP_EPILOGUE=1`，启用可选的 BF16 LoRA 输出融合，默认不启用。PowerShell 可用 `$env:K2_LORA_UP_EPILOGUE = '1'`，然后从同一窗口启动 ComfyUI。实验性 `K2_LORA_PACKED_DOWN` 保持关闭，它可能改变输出。
 
-历史 `1993915` / `152cfa5` 的 4050-token 微基准仅供背景：
+### 两阶段工作流与结果一致性
 
-| 历史模式 | 热态单次 DiT forward 中位数 |
-|---|---:|
-| 已含 Kohaku FA 的 BF16 native 图 | 1359.132 ms |
-| 缓冲复用/搬运重叠 | 1206.690 ms |
-| 再加 norm/mod/inputquant | 1175.027 ms |
-| 独立 FP16 记录 | 1150.637 ms |
+- **2096×896，容量 8000：** 第一阶段 7 步，3 个 LoRA 加 1 个 LoKr；第二阶段 5 步，切换到 2 个 LoRA。图像 7336 加文本 456，共 7792 Token，主干对齐到 7808 行，已经接近满桶。一次预热交替对照中，两个采样节点合计 **69.42 → 68.33 秒**，含节点内的加载和切换，不含文本编码、解码和保存。另一轮为 **69.66 → 69.54 秒**，不宜据此预期稳定的大幅加速。
+- **正确性：** 表中开关两组的采样结果逐值一致。两阶段工作流另做了对照，两阶段输出均逐值一致，最终 PNG 与此前只开启 Attention 跳过的参考逐像素一致。该结论仅针对这些对照，不代表所有模型、驱动或原生路径均逐值相同。
+- **缓存复用：** 5120 容量下，重启进程并更换输入顺序，覆盖 1024×1024、832×1216、1216×832、1008×688 和两种文本长度。无 LoRA 和 Rank 32 两组各 40 次 DiT 调用，均为 **磁盘加载 1 次、内存命中 39 次、新编译 0 次**。
 
-历史使用真实权重但合成 latent/context，3952 图像＋98 文本 token，batch 1、28 主 block、RTX 4060 Laptop 8 GB、VBAR headroom 1536 MiB；不含采样、TE/VAE、当前多适配器配置。当前工作流为 7336 图像 token，精确文本 token 未捕获，不能从桶估算。**历史约 1 秒不是当前 sampler 一步或整张图时间。** 详情保留于 [历史后端路由](docs/backend-routing.md)、[历史 I/O](docs/io-input-quant.md)、[原始 BF16 数据](docs/benchmarks/io-input-quant-4050.json)、[原始 FP16 数据](docs/benchmarks/fp16-4050-forward.json)，均不证明本版本性能或正确性。
+## 支持范围
 
-## Token 计数器
+| 项目 | 支持与限制 |
+|---|---|
+| 模型 | 面向 ComfyUI 的 Krea2 `SingleStreamDiT` 推理。重点验证 Turbo ConvRot INT4，不是通用模型编译器。 |
+| 显卡与系统 | 实测 Windows + NVIDIA RTX 4060 Laptop 8 GB。其他 GPU、系统和 PyTorch 版本未做同等验证。8 GB 是实测环境，不是所有工作流的显存保证。 |
+| 精度 | `auto` 跟随 ComfyUI；可选 `fp16` / `bf16` 控制 DiT 激活，不转换权重文件，不更改文本编码器和 VAE 精度。 |
+| LoRA | 热插拔面向普通线性 LoRA；完整采样以 Rank 32 为主。可选 BF16 输出融合接受符合条件的 Rank 16/32/64/128。为避免舍入变化，未验证配置的部分 LoRA 乘法保留完整行数。 |
+| LoKr 和其他适配器 | 不符合热插拔条件的权重交给 ComfyUI 处理。已验证 LoKr 混用，不意味着切换没有加载成本。 |
+| 批量与参考图 | 主干跳过针对单张推理。多张批量、特定参考图模式或额外钩子可能保留完整计算；不承诺与单张同等收益。 |
+| 第三方扩展 | 替换 DiT 前向、Attention 或注入 Transformer 回调的节点可能与完整图冲突。完整图失败会报错，不会悄悄改走另一条路径。可关闭 `full_precompile`，尝试局部融合或原计算。 |
 
-独立 `K2TokenCounter` 节点使用本地 Krea2 tokenizer 与 latent 形状，不加载模型。支持纯文本正/负提示词与 token 对齐参考；不把参考容量作为额外 padding。见 [token_counter.py](token_counter.py)。
+## 容量怎么选
 
-## 检查
+`prefill_tokens` 是每条序列的**图像、文本及参考图 Token 总上限**，不是提示词长度。完整图要求正数；超过上限会报错，不会截断输入。局部模式按实际长度运行。
 
-仅静态/标准库合同，不导入真实 Torch/Comfy、不运行模型或 GPU kernel：
+在 `K2/工具` 添加 **K2 Token 计数器**，接同一份提示词和 latent，查看「预填充参考 token」。它只做本地分词和尺寸统计，不加载模型，不自动修改容量。正负文本取较长者，不相加。计数器面向普通纯文本，参考图和额外嵌入需另行考虑。
 
-```bash
-python scripts/check_source.py
-python -m unittest discover -s tests -p "test_*.py"
-```
+例如，1024×1024 图像占 4096 Token，加上 28 个文本 Token 为 4124。只用这类输入可选 **4160**；经常换尺寸或写更长的提示词，可选 **5120**。建议按常用输入的上限留少量余量，不要为每张图都改容量。
 
-CI 不代替真实模型数值/性能验收。仓库旧 `verify_*.py` 为历史显式 GPU/模型实验入口，部分针对已停用的整图/预填充接口，**不是当前推荐验收命令，不要作为静态测试自动运行**。
+## 常见问题
+
+**为什么又编译了？** 同一容量不等于所有输入都能共用一张图。更换容量、精度、模型结构、插件源码或运行环境，以及输入布局不满足已有图的条件，都可能触发新编译。首次调用某些 GPU 算子也可能有额外准备时间。
+
+**缓存在哪里？** 默认在插件目录的 `.kernel-build/graph-hub/`，可用 `K2_GRAPH_HUB_DIR` 指定可写目录。缓存保存编译程序，不打包模型权重。只使用自己生成、可信的本机缓存，不要从陌生来源下载编译产物。
+
+**想看实现？** [加载器](__init__.py) · [完整图与动态形状](managed_program.py) · [图缓存](graph_hub.py) · [填充与跳过](graph_model.py) · [Kohaku Attention](KohakuKernelRouter/attention.py) · [LoRA 热插拔](hot_lora.py) · [INT4 权重路径](weight_route.py)
 
 ## 许可证
 
-自有代码采用 [GNU GPL v3](LICENSE)。Kohaku 复用文件保留 [KohakuMoss 许可](third_party/KohakuMoss/LICENSE)；comfy-kitchen 和 CUTLASS 归属在 `third_party/`。模型及旁路 API 基于 ComfyUI，见 [NOTICE](NOTICE)。不分发模型权重、私人工作流或提示词。
+项目自有代码采用 [GNU GPL v3](LICENSE)。Kohaku 相关代码保留 [KohakuMoss License](third_party/KohakuMoss/LICENSE)；comfy-kitchen 和 CUTLASS 的归属见 `third_party/` 与 [NOTICE](NOTICE)。仓库不分发模型权重、私人工作流或编译缓存。

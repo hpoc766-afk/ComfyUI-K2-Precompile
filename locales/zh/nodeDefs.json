@@ -1,7 +1,7 @@
 {
   "K2PrecompileLoader": {
     "display_name": "K2 模型加载器",
-    "description": "加载K2模型，使用Comfy权重与采样生命周期，支持模块级联合注意力和可逆局部融合。",
+    "description": "加载 Krea2 模型，支持完整 DiT 预编译、跨分辨率复用、填充跳过、LoRA 热插拔及局部融合。",
     "inputs": {
       "dit_name": {
         "name": "主干模型",
@@ -17,11 +17,11 @@
       },
       "precompile": {
         "name": "启用局部融合（旧预编译字段）",
-        "tooltip": "本开关与fuse_epilogue均为true才启用局部融合，否则保原计算。联合注意力涵盖QKV投影到输出投影；权重与采样仍由Comfy负责，无整图runtime。"
+        "tooltip": "仅局部模式使用：与「融合前向算子」同时开启时启用局部融合。完整 DiT 预编译不依赖本开关。"
       },
       "prefill_tokens": {
         "name": "预填充令牌数",
-        "tooltip": "已弃用的兼容字段；局部融合使用实际token长度，不执行预填充。"
+        "tooltip": "完整图模式下，图像、文本及参考图的 Token 总容量。必须大于零，超出容量报错。仅局部融合时使用实际长度。"
       },
       "hot_lora": {
         "name": "启用 LoRA 热插拔",
@@ -29,15 +29,15 @@
       },
       "fuse_epilogue": {
         "name": "融合前向算子",
-        "tooltip": "必须同时开启precompile；任一开关false保原计算。融合RMSNorm/调制、QK后处理、门控残差和受支持MLP激活乘；LoRA投影保持原调用。"
+        "tooltip": "完整图模式自动启用。仅局部融合时需同时开启「启用局部融合」。融合归一化、调制、门控残差和受支持的 MLP 激活乘。"
       },
       "activation_dtype": {
         "name": "DiT 激活精度",
         "tooltip": "auto沿用ComfyUI；fp16使用FP16激活，bf16使用BF16激活。权重存储格式保持不变，继续使用INT4、INT8、FP8等对应计算路径；不改变文本编码器和VAE精度。"
       },
       "full_precompile": {
-        "name": "旧整图选项（已停用）",
-        "tooltip": "已停用的兼容字段；设为true明确报错，不会进入managed/native整图。"
+        "name": "完整 DiT 预编译",
+        "tooltip": "编译完整 DiT 前向，自动启用图文预填充与图内融合。兼容的分辨率与文本长度可共用同一容量的图。不编译文本编码器、VAE 或采样器。"
       }
     },
     "outputs": {

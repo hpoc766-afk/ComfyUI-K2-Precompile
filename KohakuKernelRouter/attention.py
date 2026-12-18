@@ -14,6 +14,21 @@ from torch.library import triton_op, wrap_triton
 
 LOG2E = 1.0 / math.log(2.0)
 SAFE = {'BM': 64, 'BN': 32, 'warps': 4, 'stages': 1}
+DOUBLE = dict(SAFE, stages=2)
+
+
+def _local_config(q, k, mask, gate, gate_is_sigmoid):
+    # SM89 K2 image+text blocks only. Leave text blocks, masks and the
+    # explicit fullgraph router unchanged; do not change softmax tile order.
+    if (q.is_cuda and q.dtype == torch.bfloat16 and q.ndim == 4
+            and q.shape[0] == 1 and q.shape[1] == 48 and q.shape[3] == 128
+            and 2332 <= q.shape[2] <= 5148 and k.shape == (1, 12, q.shape[2], 128)
+            and mask is None and gate is not None and gate_is_sigmoid
+            and torch.cuda.get_device_capability(q.device) == (8, 9)):
+        return DOUBLE
+    return SAFE
+
+
 # Kohaku sm89 inherits sm86's seeds; shared seeds follow the arch seeds.
 SEEDS = [
     {'BM': 128, 'BN': 32, 'warps': 4, 'stages': 2},
@@ -61,18 +76,26 @@ def _fwd_tile(acc, m_i, l_i, q, k_ptrs, v_ptrs, cols, rows, c,
 
 
 @triton.jit
-def fwd_kernel(Q, K, V, Gate, Mask, Out, c, LQ, LK,
+def fwd_kernel(Q, K, V, Gate, Mask, Valid, Out, c, LQ, LK,
                sq_b, sq_h, sq_n, sq_d, sk_b, sk_h, sk_n, sk_d,
                sv_b, sv_h, sv_n, sv_d, sm_b, sm_h, sm_q, sm_k,
                HQ: tl.constexpr, HK: tl.constexpr, D: tl.constexpr,
                BM: tl.constexpr, BN: tl.constexpr,
-               MASK_KIND: tl.constexpr, GATE_KIND: tl.constexpr):
+               MASK_KIND: tl.constexpr, GATE_KIND: tl.constexpr, PREFIX: tl.constexpr = False):
     pid, head, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     kv_head = head // (HQ // HK)
     c = tl.full((), 1.0, tl.float32) * c
     offs_m = pid.to(tl.int64) * BM + tl.arange(0, BM)
     offs_d = tl.arange(0, D)
     rows = offs_m < LQ
+    out = ((batch.to(tl.int64) * LQ + offs_m[:, None]) * HQ + head) * D + offs_d[None, :]
+    if PREFIX:
+        # Keep physical output/gate strides. Only the reduction and active rows shrink.
+        valid = tl.minimum(LK, tl.load(Valid))
+        LK = tl.minimum(LK, tl.cdiv(valid, BN) * BN)
+        if pid * BM >= valid:
+            tl.store(Out + out, tl.full((BM, D), 0, Out.dtype.element_ty), rows[:, None])
+            return
     q = tl.load(Q + batch.to(tl.int64) * sq_b + head * sq_h
                 + offs_m[:, None] * sq_n + offs_d[None, :] * sq_d, rows[:, None], other=0.0)
     acc = tl.zeros([BM, D], tl.float32)
@@ -100,13 +123,14 @@ def fwd_kernel(Q, K, V, Gate, Mask, Out, c, LQ, LK,
             offs_n < LK, rows, c,
             mask_base + offs_m[:, None] * sm_q + offs_n[None, :] * sm_k,
             D ** 0.5, MASK_KIND, True)
-    out = ((batch.to(tl.int64) * LQ + offs_m[:, None]) * HQ + head) * D + offs_d[None, :]
     o = tl.where(l_i[:, None] == 0, 0.0, acc / l_i[:, None]).to(Out.dtype.element_ty)
     if GATE_KIND:
         gate = tl.load(Gate + out, rows[:, None], other=0.0)
         if GATE_KIND == 1:
             gate = (1.0 / (1.0 + tl.exp(-gate.to(tl.float32)))).to(Out.dtype.element_ty)
         o = (o.to(tl.float32) * gate.to(tl.float32)).to(Out.dtype.element_ty)
+    if PREFIX:
+        o = tl.where(offs_m[:, None] < valid, o, 0.0)
     tl.store(Out + out, o, rows[:, None])
 
 
@@ -143,9 +167,12 @@ def _mask_layout(mask, q, k):
     return tuple(0 if size == 1 else stride for size, stride in zip(sizes, strides)), 1 if mask.dtype == torch.bool else 2
 
 
-def launch(q, k, v, mask, gate, gate_is_sigmoid, cfg, wrapped=False):
+def launch(q, k, v, mask, gate, gate_is_sigmoid, cfg, wrapped=False, valid=None):
     if not q.is_cuda or k.device != q.device or v.device != q.device:
         raise ValueError('Kohaku FA requires Q/K/V on the same CUDA device')
+    prefix = valid is not None
+    if prefix and (valid.device != q.device or valid.dtype != torch.int32 or valid.ndim != 0 or q.shape[2] != k.shape[2]):
+        raise ValueError('Kohaku prefix requires self attention on the same device')
     if mask is not None and (mask.device != q.device or mask.dtype not in (
             torch.bool, torch.float16, torch.bfloat16, torch.float32, torch.float64)):
         raise ValueError('Kohaku FA requires a boolean or floating-point mask on the Q/K/V device')
@@ -170,10 +197,10 @@ def launch(q, k, v, mask, gate, gate_is_sigmoid, cfg, wrapped=False):
         gate_kind = 2 if gate_is_sigmoid else 1
     runner = wrap_triton(fwd_kernel) if wrapped else fwd_kernel
     runner[(triton.cdiv(length, cfg['BM']), heads, batch)](
-        q, k, v, gate if gate is not None else q, mask if mask is not None else q, out,
+        q, k, v, gate if gate is not None else q, mask if mask is not None else q, valid if prefix else q, out,
         LOG2E * dim ** -0.5, length, k.shape[2], *q.stride(), *k.stride(), *v.stride(), *strides,
         HQ=heads, HK=k.shape[1], D=dim, BM=cfg['BM'], BN=cfg['BN'],
-        MASK_KIND=mask_kind, GATE_KIND=gate_kind,
+        MASK_KIND=mask_kind, GATE_KIND=gate_kind, PREFIX=prefix,
         num_warps=cfg['warps'], num_stages=cfg['stages'])
     return out
 
@@ -181,18 +208,20 @@ def launch(q, k, v, mask, gate, gate_is_sigmoid, cfg, wrapped=False):
 @triton_op('k2_fullgraph::kohaku_fa_launch', mutates_args=())
 def compiled_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                        mask: torch.Tensor | None, gate: torch.Tensor | None,
-                       gate_is_sigmoid: bool, bm: int, bn: int, warps: int, stages: int) -> torch.Tensor:
+                       gate_is_sigmoid: bool, bm: int, bn: int, warps: int, stages: int,
+                       valid: torch.Tensor | None = None) -> torch.Tensor:
     return launch(q, k, v, mask, gate, gate_is_sigmoid,
-                  {'BM': bm, 'BN': bn, 'warps': warps, 'stages': stages}, wrapped=True)
+                  {'BM': bm, 'BN': bn, 'warps': warps, 'stages': stages}, wrapped=True, valid=valid)
 
 
 @torch.library.custom_op('k2_fullgraph::kohaku_fa', mutates_args=())
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
               mask: torch.Tensor | None, gate: torch.Tensor | None,
-              gate_is_sigmoid: bool) -> torch.Tensor:
-    return launch(q, k, v, mask, gate, gate_is_sigmoid, SAFE)
+              gate_is_sigmoid: bool, valid: torch.Tensor | None = None) -> torch.Tensor:
+    cfg = _local_config(q, k, mask, gate, gate_is_sigmoid)
+    return launch(q, k, v, mask, gate, gate_is_sigmoid, cfg, valid=valid)
 
 
 @attention.register_fake
-def _fake(q, k, v, mask, gate, gate_is_sigmoid):
+def _fake(q, k, v, mask, gate, gate_is_sigmoid, valid=None):
     return torch.empty((q.shape[0], q.shape[2], q.shape[1] * q.shape[3]), device=q.device, dtype=q.dtype)
