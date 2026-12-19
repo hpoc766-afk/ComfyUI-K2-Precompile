@@ -11,6 +11,9 @@ from .precision import ACTIVATION_DTYPES, patch_activation_dtype
 
 
 class K2PrecompileLoader:
+    # Both historical IDs serialize these nine widgets by position.
+    DEPRECATED = True
+
     @classmethod
     def INPUT_TYPES(cls):
         dit_files = folder_paths.get_filename_list("diffusion_models")
@@ -56,7 +59,7 @@ class K2PrecompileLoader:
     RETURN_TYPES = ("MODEL", "CLIP", "VAE")
     RETURN_NAMES = ("模型", "文本编码器", "变分自编码器")
     FUNCTION = "load"
-    CATEGORY = "K2/模型加载"
+    CATEGORY = "Krea2"
     DESCRIPTION = "加载 Krea2 模型，支持完整 DiT 预编译、跨分辨率复用、填充跳过、LoRA 热插拔及局部融合。"
     EXPERIMENTAL = True
 
@@ -79,14 +82,57 @@ class K2PrecompileLoader:
         return model, clip, vae
 
 
+class Krea2Loader(K2PrecompileLoader):
+    DEPRECATED = False
+    FUNCTION = "load_mode"
+    RETURN_NAMES = ("MODEL", "CLIP", "VAE")
+    DESCRIPTION = "Load Krea2, its text encoder and VAE. Choose full DiT compilation for repeated sampling."
+    SEARCH_ALIASES = ["K2", "Kohaku", "K2 模型加载器", "K2 Precompile"]
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        legacy = super().INPUT_TYPES()
+        files = legacy["required"]
+        return {"required": {
+            "dit_name": files["dit_name"],
+            "text_encoder_name": files["text_encoder_name"],
+            "vae_name": files["vae_name"],
+            "execution_mode": (["Standard", "Local", "Full"], {
+                "default": "Standard",
+                "tooltip": "Standard: ComfyUI. Local: fuse individual operations. Full: compile and reuse the DiT graph.",
+            }),
+            "prefill_tokens": ("INT", {
+                "default": 5120, "min": 1, "max": 65536, "step": 1,
+                "tooltip": "Full mode only. Include image, text and reference tokens. Use the token counter to estimate capacity.",
+            }),
+            "hot_lora": ("BOOLEAN", {
+                "default": False,
+                "tooltip": "Switch linear LoRAs without merging weights. LoKr uses ComfyUI patches.",
+            }),
+            "activation_dtype": (list(ACTIVATION_DTYPES), {
+                "default": "auto", "tooltip": "Change DiT activation precision only, not weight storage.",
+            }),
+        }}
+
+    def load_mode(self, dit_name, text_encoder_name, vae_name, execution_mode,
+                  prefill_tokens, hot_lora, activation_dtype):
+        local = execution_mode == "Local"
+        return self.load(dit_name, text_encoder_name, vae_name, precompile=local,
+                         prefill_tokens=prefill_tokens, hot_lora=hot_lora,
+                         full_precompile=execution_mode == "Full", fuse_epilogue=local,
+                         activation_dtype=activation_dtype)
+
+
 NODE_CLASS_MAPPINGS = {
+    "Krea2Loader": Krea2Loader,
     "K2PrecompileLoader-2": K2PrecompileLoader,
     "K2PrecompileLoader": K2PrecompileLoader,  # legacy class_type kept as a compatibility alias
     "K2TokenCounter": K2TokenCounter,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "K2PrecompileLoader-2": "K2 模型加载器-2",
-    "K2PrecompileLoader": "K2 模型加载器",
-    "K2TokenCounter": "K2 Token 计数器",
+    "Krea2Loader": "Krea2 Loader · Kohaku",
+    "K2PrecompileLoader-2": "K2 Loader 2 (Legacy)",
+    "K2PrecompileLoader": "K2 Loader (Legacy)",
+    "K2TokenCounter": "Krea2 Token Counter",
 }
 WEB_DIRECTORY = "./web"

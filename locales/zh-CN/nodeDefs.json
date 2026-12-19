@@ -1,86 +1,75 @@
 {
-  "K2PrecompileLoader": {
-    "display_name": "K2 模型加载器",
-    "description": "加载 Krea2 模型，支持完整 DiT 预编译、跨分辨率复用、填充跳过、LoRA 热插拔及局部融合。",
+  "Krea2Loader": {
+    "display_name": "Krea2 模型加载器 · Kohaku",
+    "description": "加载 Krea2 主模型、文本编码器和 VAE。连续出图时可选整图预编译，复用不同尺寸的计算图。",
     "inputs": {
-      "dit_name": {
-        "name": "主干模型",
-        "tooltip": "选择 K2 主干模型权重文件。"
+      "dit_name": {"name": "主模型", "tooltip": "从 diffusion_models 选择 Krea2 权重。"},
+      "text_encoder_name": {"name": "文本编码器", "tooltip": "从 text_encoders 选择与 Krea2 匹配的编码器。"},
+      "vae_name": {"name": "VAE", "tooltip": "用于图像编码和解码。"},
+      "execution_mode": {
+        "name": "运行模式",
+        "tooltip": "标准：使用 ComfyUI 原计算。局部融合：合并部分算子。整图预编译：首次编译较慢，后续可复用并跳过填充。",
+        "options": {"Standard": "标准", "Local": "局部融合", "Full": "整图预编译"}
       },
-      "text_encoder_name": {
-        "name": "文本编码器",
-        "tooltip": "选择 K2 使用的文本编码器权重文件。"
-      },
-      "vae_name": {
-        "name": "变分自编码器",
-        "tooltip": "选择用于图像与潜空间转换的变分自编码器权重文件。"
-      },
-      "precompile": {
-        "name": "启用局部融合（旧预编译字段）",
-        "tooltip": "仅局部模式使用：与「融合前向算子」同时开启时启用局部融合。完整 DiT 预编译不依赖本开关。"
-      },
-      "prefill_tokens": {
-        "name": "预填充令牌数",
-        "tooltip": "完整图模式下，图像、文本及参考图的 Token 总容量。必须大于零，超出容量报错。仅局部融合时使用实际长度。"
-      },
-      "hot_lora": {
-        "name": "启用 LoRA 热插拔",
-        "tooltip": "保留普通线性LoRA可逆旁路及已挂hook；LoKr保留Comfy原生权重补丁语义。"
-      },
-      "fuse_epilogue": {
-        "name": "融合前向算子",
-        "tooltip": "完整图模式自动启用。仅局部融合时需同时开启「启用局部融合」。融合归一化、调制、门控残差和受支持的 MLP 激活乘。"
-      },
-      "activation_dtype": {
-        "name": "DiT 激活精度",
-        "tooltip": "auto沿用ComfyUI；fp16使用FP16激活，bf16使用BF16激活。权重存储格式保持不变，继续使用INT4、INT8、FP8等对应计算路径；不改变文本编码器和VAE精度。"
-      },
-      "full_precompile": {
-        "name": "完整 DiT 预编译",
-        "tooltip": "编译完整 DiT 前向，自动启用图文预填充与图内融合。兼容的分辨率与文本长度可共用同一容量的图。不编译文本编码器、VAE 或采样器。"
-      }
+      "prefill_tokens": {"name": "Token 容量", "tooltip": "仅整图模式使用。须容纳图像、文本和参考图。可先用 Token 计数器估算，再为参考图留出余量。"},
+      "hot_lora": {"name": "LoRA 热插拔", "tooltip": "在本节点之后加载普通线性 LoRA，无需合并到主模型。LoKr 仍由 ComfyUI 处理。"},
+      "activation_dtype": {"name": "激活精度", "tooltip": "自动沿用 ComfyUI。只影响主模型的计算精度，不转换权重文件。", "options": {"auto": "自动", "fp16": "FP16", "bf16": "BF16"}}
     },
     "outputs": {
-      "0": {
-        "name": "模型"
-      },
-      "1": {
-        "name": "文本编码器"
-      },
-      "2": {
-        "name": "变分自编码器"
-      }
+      "0": {"name": "模型", "tooltip": "接 LoRA 加载器或采样器。"},
+      "1": {"name": "文本编码器", "tooltip": "接提示词编码节点。"},
+      "2": {"name": "VAE", "tooltip": "接 VAE 编码或解码节点。"}
     }
   },
   "K2TokenCounter": {
-    "display_name": "K2 Token 计数器",
-    "description": "使用本地 Krea2 tokenizer 统计提示词、实际文本序列和 latent token，给出独立的预填充参考，不加载模型权重。",
+    "display_name": "Krea2 Token 计数器",
+    "description": "根据纯文本提示词与潜空间尺寸估算每条序列的容量。不加载模型，不计入参考图。",
     "inputs": {
-      "positive": {
-        "name": "正向提示词",
-        "tooltip": "与正向文本编码节点使用同一份提示词。分别统计原提示词和去除 Krea2 模板前缀后的序列长度。"
-      },
-      "latent": {
-        "name": "潜空间",
-        "tooltip": "只读取实际 latent 尺寸，按 Krea2 的 2×2 patch 向上取整统计，不移动或修改张量。"
-      },
-      "negative": {
-        "name": "负向提示词",
-        "tooltip": "与负向文本编码节点使用同一份提示词；参考容量取正负较长序列，不相加。"
-      },
-      "alignment": {
-        "name": "参考对齐倍数",
-        "tooltip": "将联合 token 数向上对齐到此倍数。默认 64；设为 1 返回精确联合长度。"
-      }
+      "positive": {"name": "正向提示词", "tooltip": "与正向编码节点使用相同的纯文本。"},
+      "latent": {"name": "潜空间", "tooltip": "只读取尺寸，不移动或修改数据。"},
+      "negative": {"name": "负向提示词", "tooltip": "可选。正负文本取较长者，不相加。"},
+      "alignment": {"name": "容量对齐", "tooltip": "建议容量向上取整到该数的倍数。默认 64，填 1 可查看精确总数。"}
     },
     "outputs": {
-      "0": {"name": "正向提示词 token"},
-      "1": {"name": "负向提示词 token"},
-      "2": {"name": "latent token"},
-      "3": {"name": "DiT 文本 token"},
-      "4": {"name": "联合 token"},
-      "5": {"name": "预填充参考 token"},
-      "6": {"name": "统计说明"}
+      "0": {"name": "正向原文", "tooltip": "不含模板的正向提示词 Token 数。"},
+      "1": {"name": "负向原文", "tooltip": "不含模板的负向提示词 Token 数。"},
+      "2": {"name": "图像 Token", "tooltip": "按潜空间中每 2×2 个位置计一个 Token。"},
+      "3": {"name": "文本 Token", "tooltip": "实际进入主模型的正负文本长度中较大的一个。"},
+      "4": {"name": "合计", "tooltip": "图像加文本，尚未对齐。"},
+      "5": {"name": "建议容量", "tooltip": "向上对齐后的总数，可用于加载器的 Token 容量。"},
+      "6": {"name": "详细报告", "tooltip": "包含文本编码、图像尺寸和容量计算过程的中文报告。"}
     }
+  },
+  "K2PrecompileLoader": {
+    "display_name": "K2 模型加载器（旧版）",
+    "description": "兼容已有工作流。新工作流请选 Krea2 模型加载器。",
+    "inputs": {
+      "dit_name": {"name": "主模型", "tooltip": "选择 Krea2 权重。"},
+      "text_encoder_name": {"name": "文本编码器", "tooltip": "选择 Krea2 文本编码器。"},
+      "vae_name": {"name": "VAE", "tooltip": "选择图像编解码器。"},
+      "precompile": {"name": "局部融合", "tooltip": "与算子融合同时开启才生效。整图模式忽略此项。"},
+      "prefill_tokens": {"name": "Token 容量", "tooltip": "仅整图模式使用，包含文本、图像及参考图。"},
+      "hot_lora": {"name": "LoRA 热插拔", "tooltip": "适用于普通线性 LoRA，LoKr 由 ComfyUI 处理。"},
+      "full_precompile": {"name": "整图预编译", "tooltip": "优先于局部开关，自动启用图内融合。"},
+      "fuse_epilogue": {"name": "算子融合", "tooltip": "仅局部模式需要与局部融合同时开启。"},
+      "activation_dtype": {"name": "激活精度", "tooltip": "只影响主模型激活精度。", "options": {"auto": "自动", "fp16": "FP16", "bf16": "BF16"}}
+    },
+    "outputs": {"0": {"name": "模型"}, "1": {"name": "文本编码器"}, "2": {"name": "VAE"}}
+  },
+  "K2PrecompileLoader-2": {
+    "display_name": "K2 模型加载器 2（旧版）",
+    "description": "兼容已有工作流。新工作流请选 Krea2 模型加载器。",
+    "inputs": {
+      "dit_name": {"name": "主模型", "tooltip": "选择 Krea2 权重。"},
+      "text_encoder_name": {"name": "文本编码器", "tooltip": "选择 Krea2 文本编码器。"},
+      "vae_name": {"name": "VAE", "tooltip": "选择图像编解码器。"},
+      "precompile": {"name": "局部融合", "tooltip": "与算子融合同时开启才生效。整图模式忽略此项。"},
+      "prefill_tokens": {"name": "Token 容量", "tooltip": "仅整图模式使用，包含文本、图像及参考图。"},
+      "hot_lora": {"name": "LoRA 热插拔", "tooltip": "适用于普通线性 LoRA，LoKr 由 ComfyUI 处理。"},
+      "full_precompile": {"name": "整图预编译", "tooltip": "优先于局部开关，自动启用图内融合。"},
+      "fuse_epilogue": {"name": "算子融合", "tooltip": "仅局部模式需要与局部融合同时开启。"},
+      "activation_dtype": {"name": "激活精度", "tooltip": "只影响主模型激活精度。", "options": {"auto": "自动", "fp16": "FP16", "bf16": "BF16"}}
+    },
+    "outputs": {"0": {"name": "模型"}, "1": {"name": "文本编码器"}, "2": {"name": "VAE"}}
   }
 }

@@ -1,0 +1,75 @@
+{
+  "Krea2Loader": {
+    "display_name": "Krea2 Loader · Kohaku",
+    "description": "Load Krea2, its text encoder and VAE. Full DiT compilation can reuse a graph across resolutions.",
+    "inputs": {
+      "dit_name": {"name": "Model", "tooltip": "Select Krea2 weights from diffusion_models."},
+      "text_encoder_name": {"name": "Text encoder", "tooltip": "Select a compatible Krea2 encoder from text_encoders."},
+      "vae_name": {"name": "VAE", "tooltip": "Used to encode and decode images."},
+      "execution_mode": {
+        "name": "Run mode",
+        "tooltip": "Standard uses ComfyUI. Local fusion combines individual operations. Full DiT takes longer on the first run, then reuses the graph and skips padding.",
+        "options": {"Standard": "Standard", "Local": "Local fusion", "Full": "Full DiT compile"}
+      },
+      "prefill_tokens": {"name": "Token capacity", "tooltip": "Full DiT only. Include image, text and reference tokens. Use the counter to estimate capacity and add room for references."},
+      "hot_lora": {"name": "Hot-swap LoRA", "tooltip": "Load ordinary linear LoRAs after this node without merging weights. ComfyUI handles LoKr."},
+      "activation_dtype": {"name": "Activations", "tooltip": "Auto follows ComfyUI. Only DiT activations change, not stored weights.", "options": {"auto": "Auto", "fp16": "FP16", "bf16": "BF16"}}
+    },
+    "outputs": {
+      "0": {"name": "Model", "tooltip": "Connect to a LoRA loader or sampler."},
+      "1": {"name": "Text encoder", "tooltip": "Connect to the prompt encoder."},
+      "2": {"name": "VAE", "tooltip": "Connect to VAE Encode or VAE Decode."}
+    }
+  },
+  "K2TokenCounter": {
+    "display_name": "Krea2 Token Counter",
+    "description": "Estimate per-sequence capacity from plain text and latent size. No model weights required. Reference images are not counted.",
+    "inputs": {
+      "positive": {"name": "Positive prompt", "tooltip": "Use the plain text sent to the positive prompt encoder."},
+      "latent": {"name": "Latent", "tooltip": "Reads dimensions without moving or modifying the latent."},
+      "negative": {"name": "Negative prompt", "tooltip": "Optional. The longer prompt determines capacity; the lengths are not added."},
+      "alignment": {"name": "Round up to", "tooltip": "Round capacity up to a multiple of this number. Default: 64. Use 1 for the exact total."}
+    },
+    "outputs": {
+      "0": {"name": "Positive raw", "tooltip": "Positive prompt tokens without the template."},
+      "1": {"name": "Negative raw", "tooltip": "Negative prompt tokens without the template."},
+      "2": {"name": "Image tokens", "tooltip": "One token per 2×2 latent patch."},
+      "3": {"name": "Text tokens", "tooltip": "Longer of the two text sequences reaching the DiT."},
+      "4": {"name": "Total", "tooltip": "Image plus text tokens before rounding."},
+      "5": {"name": "Suggested capacity", "tooltip": "Rounded total for the loader's token capacity."},
+      "6": {"name": "Full report", "tooltip": "Detailed text, image and capacity calculations. The legacy string output is in Chinese."}
+    }
+  },
+  "K2PrecompileLoader": {
+    "display_name": "K2 Loader (Legacy)",
+    "description": "For existing workflows. Use Krea2 Loader for new workflows.",
+    "inputs": {
+      "dit_name": {"name": "Model", "tooltip": "Choose Krea2 weights."},
+      "text_encoder_name": {"name": "Text encoder", "tooltip": "Choose a Krea2 text encoder."},
+      "vae_name": {"name": "VAE", "tooltip": "Choose an image encoder and decoder."},
+      "precompile": {"name": "Local fusion", "tooltip": "Also enable Fuse operations. Ignored in Full DiT mode."},
+      "prefill_tokens": {"name": "Token capacity", "tooltip": "Full DiT only. Includes text, image and reference tokens."},
+      "hot_lora": {"name": "Hot-swap LoRA", "tooltip": "For ordinary linear LoRAs. ComfyUI handles LoKr."},
+      "full_precompile": {"name": "Full DiT compile", "tooltip": "Overrides the local switches and enables fusion inside the graph."},
+      "fuse_epilogue": {"name": "Fuse operations", "tooltip": "Enable together with Local fusion for local mode."},
+      "activation_dtype": {"name": "Activations", "tooltip": "Changes DiT activation precision only.", "options": {"auto": "Auto", "fp16": "FP16", "bf16": "BF16"}}
+    },
+    "outputs": {"0": {"name": "Model"}, "1": {"name": "Text encoder"}, "2": {"name": "VAE"}}
+  },
+  "K2PrecompileLoader-2": {
+    "display_name": "K2 Loader 2 (Legacy)",
+    "description": "For existing workflows. Use Krea2 Loader for new workflows.",
+    "inputs": {
+      "dit_name": {"name": "Model", "tooltip": "Choose Krea2 weights."},
+      "text_encoder_name": {"name": "Text encoder", "tooltip": "Choose a Krea2 text encoder."},
+      "vae_name": {"name": "VAE", "tooltip": "Choose an image encoder and decoder."},
+      "precompile": {"name": "Local fusion", "tooltip": "Also enable Fuse operations. Ignored in Full DiT mode."},
+      "prefill_tokens": {"name": "Token capacity", "tooltip": "Full DiT only. Includes text, image and reference tokens."},
+      "hot_lora": {"name": "Hot-swap LoRA", "tooltip": "For ordinary linear LoRAs. ComfyUI handles LoKr."},
+      "full_precompile": {"name": "Full DiT compile", "tooltip": "Overrides the local switches and enables fusion inside the graph."},
+      "fuse_epilogue": {"name": "Fuse operations", "tooltip": "Enable together with Local fusion for local mode."},
+      "activation_dtype": {"name": "Activations", "tooltip": "Changes DiT activation precision only.", "options": {"auto": "Auto", "fp16": "FP16", "bf16": "BF16"}}
+    },
+    "outputs": {"0": {"name": "Model"}, "1": {"name": "Text encoder"}, "2": {"name": "VAE"}}
+  }
+}

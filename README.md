@@ -30,18 +30,20 @@ git clone https://github.com/hpoc766-afk/ComfyUI-K2-Precompile.git custom_nodes/
 | `models/vae/` | `qwen_image_vae.safetensors` |
 | `models/loras/` | 可选，适配 Krea2 的 LoRA |
 
-1. 在 `K2/模型加载` 添加 **K2 模型加载器-2**，选择三个权重。旧的 **K2 模型加载器** 指向同一实现。
+1. 搜索 `Krea2`，添加 **Krea2 模型加载器 · Kohaku**，选择三个权重。加载器和计数器跟随 ComfyUI 的界面语言，支持中文和英文。
 2. 将 `MODEL` 接到 LoRA 加载器或采样器，`CLIP` 接文本编码，`VAE` 接解码。无需更换 KSampler。
-3. **打开 `full_precompile`，`prefill_tokens` 先设为 `5120`，`activation_dtype` 保持 `auto`。** 如果要用普通 LoRA，再打开 `hot_lora`，在本节点之后加载 LoRA。
-4. 第一次采样会编译，耗时可能明显长于后续出图。控制台的 `[K2 hub] compile` 表示新编译，`[K2 hub] load` 表示从磁盘加载。
+3. 连续出图时，**运行模式选「整图预编译」，Token 容量先设为 `5120`，激活精度保持「自动」。** 如需切换普通 LoRA，打开「LoRA 热插拔」，在本节点之后加载 LoRA。
+4. 整图模式首次采样会编译，耗时可能明显长于后续出图。控制台的 `[K2 hub] compile` 表示新编译，`[K2 hub] load` 表示从磁盘加载。
 
-| 模式 | `full_precompile` | `precompile` | `fuse_epilogue` |
-|---|---|---|---|
-| 完整 DiT 预编译（推荐连续出图） | 开 | 不影响 | 自动启用图内融合 |
-| 仅局部融合 | 关 | 开 | 开 |
-| 不启用上述两项优化（默认） | 关 | 关 | 关 |
+| 运行模式 | API 值 `execution_mode` | 什么时候用 |
+|---|---|---|
+| 标准（默认） | `Standard` | 使用 ComfyUI 常规计算，不预编译 |
+| 局部融合 | `Local` | 合并部分算子，不编译整张图 |
+| 整图预编译 | `Full` | 连续生成，启用图内融合、缓存复用和填充跳过 |
 
-`precompile` 是旧的局部融合字段，**只打开它不会编译整张图**。`hot_lora` 和 `activation_dtype` 独立设置。完整图只编译 DiT 前向，不编译文本编码器、采样循环或 VAE。
+只有整图模式使用 Token 容量。`hot_lora` 和 `activation_dtype` 独立设置。整图只编译 DiT 前向，不编译文本编码器、采样循环或 VAE。
+
+**旧工作流无需改线。** `K2PrecompileLoader` 和 `K2PrecompileLoader-2` 保留原参数与顺序。旧版 `full_precompile` 开启即为整图模式；关闭时，`precompile` 和 `fuse_epilogue` 同时开启才是局部融合。新工作流使用 `Krea2Loader`。
 
 ## 性能实测
 
@@ -78,13 +80,13 @@ git clone https://github.com/hpoc766-afk/ComfyUI-K2-Precompile.git custom_nodes/
 | LoRA | 热插拔面向普通线性 LoRA；完整采样以 Rank 32 为主。可选 BF16 输出融合接受符合条件的 Rank 16/32/64/128。为避免舍入变化，未验证配置的部分 LoRA 乘法保留完整行数。 |
 | LoKr 和其他适配器 | 不符合热插拔条件的权重交给 ComfyUI 处理。已验证 LoKr 混用，不意味着切换没有加载成本。 |
 | 批量与参考图 | 主干跳过针对单张推理。多张批量、特定参考图模式或额外钩子可能保留完整计算；不承诺与单张同等收益。 |
-| 第三方扩展 | 替换 DiT 前向、Attention 或注入 Transformer 回调的节点可能与完整图冲突。完整图失败会报错，不会悄悄改走另一条路径。可关闭 `full_precompile`，尝试局部融合或原计算。 |
+| 第三方扩展 | 替换 DiT 前向、Attention 或注入 Transformer 回调的节点可能与完整图冲突。完整图失败会报错，不会悄悄改走另一条路径。可改选「局部融合」或「标准」。 |
 
 ## 容量怎么选
 
 `prefill_tokens` 是每条序列的**图像、文本及参考图 Token 总上限**，不是提示词长度。完整图要求正数；超过上限会报错，不会截断输入。局部模式按实际长度运行。
 
-在 `K2/工具` 添加 **K2 Token 计数器**，接同一份提示词和 latent，查看「预填充参考 token」。它只做本地分词和尺寸统计，不加载模型，不自动修改容量。正负文本取较长者，不相加。计数器面向普通纯文本，参考图和额外嵌入需另行考虑。
+在 `Krea2` 分类添加 **Krea2 Token 计数器**，接同一份提示词和 latent，运行后查看「建议容量」。点击容量数字即可复制。它只做本地分词和尺寸统计，不加载模型，不自动修改容量。正负文本取较长者，不相加。计数器面向普通纯文本，参考图和额外嵌入需另行考虑。
 
 例如，1024×1024 图像占 4096 Token，加上 28 个文本 Token 为 4124。只用这类输入可选 **4160**；经常换尺寸或写更长的提示词，可选 **5120**。建议按常用输入的上限留少量余量，不要为每张图都改容量。
 

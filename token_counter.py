@@ -55,9 +55,10 @@ class K2TokenCounter:
     RETURN_TYPES = ("INT", "INT", "INT", "INT", "INT", "INT", "STRING")
     RETURN_NAMES = ("正向提示词 token", "负向提示词 token", "latent token", "DiT 文本 token", "联合 token", "预填充参考 token", "统计说明")
     FUNCTION = "count"
-    CATEGORY = "K2/工具"
+    CATEGORY = "Krea2"
+    SEARCH_ALIASES = ["K2 Token 计数器", "K2 tokens", "prefill"]
     OUTPUT_NODE = True
-    DESCRIPTION = "使用 Krea2 本地 tokenizer 统计提示词与实际文本序列，按 latent 的 2×2 patch 计算预填充参考。不加载模型权重，也不改预填充设置。"
+    DESCRIPTION = "Estimate token capacity from prompts and latent dimensions without loading model weights."
 
     def __init__(self):
         self.tokenizer = Krea2Tokenizer()
@@ -86,4 +87,8 @@ class K2TokenCounter:
             f"预填充参考：{prefill}（向上对齐 {alignment}）\n"
             f"每条序列计数；batch={shape[0]}，frames={frames}，不乘入序列长度。"
         )
-        return {"ui": {"text": [report]}, "result": (pos_raw, neg_raw, latent_tokens, text_tokens, total, prefill, report)}
+        # Keep the existing STRING output stable. The UI formats numbers in the viewer's language.
+        counts = {"capacity": prefill, "total": total, "alignment": alignment,
+                  "image": latent_tokens, "text": text_tokens, "positive": pos_text, "negative": neg_text}
+        return {"ui": {"text": [report], "k2_counts": [counts]},
+                "result": (pos_raw, neg_raw, latent_tokens, text_tokens, total, prefill, report)}
